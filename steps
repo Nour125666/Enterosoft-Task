@@ -1,0 +1,203 @@
+Yep. For Task 2, the plan is to boot Gentoo from a spare microSD on your STM32MP157 Discovery kit, then SSH into it as nour. We’ll reuse ST’s board-specific bootloader, kernel, and device tree. The part you install is the Gentoo ARM userspace, and you’ll use Gentoo’s binary package host to get OpenSSH and DHCP without compiling them on the board. stm32mpu
+
+One thing to put in your project note up front. The STM32MP157 runs 32-bit ARMv7-A. Enterosoft’s Task 2 asks for physical ARM64, so this is an ARMv7 adaptation. I cannot confirm whether they’ll accept the substitution. The commands below use STM32MP157D-DK1 as an example. Read the exact suffix on your board before choosing the ST image. Product - STMicroelectronics
+1. Boot the stock card and record what works
+Windows → PuTTY. Connect the board’s ST-LINK USB micro-B port to your PC, select its COM port in PuTTY, and open a Serial session at 115200 baud, 8N1, flow control None. Connect Ethernet to your router, set the board’s switches to microSD boot using ST’s diagram, and power it on with the stock card inserted. stm32mpu
+
+STM32 board → stock OpenSTLinux, through PuTTY
+tr '\0' '\n' </proc/device-tree/model
+uname -m
+uname -r
+cat /etc/os-release
+cat /proc/cmdline
+findmnt /
+findmnt /boot
+lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID,MOUNTPOINTS
+
+Save this output. The model picks the ST flash layout, uname -r identifies the matching kernel modules, and console= in /proc/cmdline tells you which serial login to enable. If you have a blank card, use the ST Starter Package in the next step to make and boot a stock card first. Keep a bootable stock card for recovery. stm32mpu
+2. Prepare the ST image and download Gentoo
+Ubuntu 24.04 build machine. You can use your existing Ubuntu QEMU guest for this. It prepares the SD image file. The STM32 does the actual board boot. Keep these commands in the same shell so the variables carry across steps.
+sudo apt update
+sudo apt install arch-install-scripts qemu-user-static gdisk parted \
+  rsync e2fsprogs xz-utils curl gnupg xxd
+
+work="$HOME/enterosoft-task2"
+mkdir -p "$work"
+
+Download and extract the ST OpenSTLinux Starter Package for your kit. In the extracted package, enter the directory containing scripts/create_sdcard_from_flashlayout.sh, then run:
+board=stm32mp157d-dk1    # Use the exact model from step 1
+find . -type f -iname "FlashLayout_sdcard_${board}*.tsv"
+
+read -r -p 'Paste the matching SD flash-layout path: ' layout
+./scripts/create_sdcard_from_flashlayout.sh "$layout"
+
+find . -type f -name '*.raw'
+read -r -p 'Paste the generated .raw path: ' stock
+cp --sparse=always -n -- "$stock" "$work/gentoo-stm32mp157.img"
+
+Use the matching SD layout and save the name of the ST release you used. If it differs from the release you booted in step 1, boot this stock image on the spare card first and repeat the checks. That gives you a known-good baseline for the exact files you’re about to reuse. stm32mpu
+
+Ubuntu build machine → download and verify Stage 3. This fetches the current ARMv7 hard-float OpenRC archive, verifies the detached signature against Gentoo’s weekly release key, and records the SHA-256 for your notes. Continue only if the whole block succeeds. distfiles.gentoo.org
+cd "$work"
+set -o pipefail
+
+base=https://distfiles.gentoo.org/releases/arm/autobuilds
+flavor=stage3-armv7a_hardfp-openrc
+key=13EBBDBEDE7A12775DFDB1BABB572E0E2D182910
+
+stage_path=$(curl -fsSL "$base/latest-$flavor.txt" |
+  awk '$1 ~ /^[0-9]+T[0-9]+Z\/stage3-armv7a_hardfp-openrc-[0-9]+T[0-9]+Z\.tar\.xz$/ {print $1}')
+stage=${stage_path##*/}
+
+test -n "$stage" &&
+curl -fL -o "$stage" "$base/$stage_path" &&
+curl -fL -o "$stage.asc" "$base/$stage_path.asc" &&
+gpg --keyserver hkps://keys.gentoo.org --recv-keys "$key" &&
+gpg --status-fd 1 --verify "$stage.asc" "$stage" |
+  awk -v key="$key" '$2 == "VALIDSIG" && ($3 == key || $NF == key) {ok=1} END {exit !ok}' &&
+sha256sum "$stage" | tee stage3.sha256
+
+3. Make space and install the Gentoo root filesystem
+Ubuntu build machine. These commands edit the local image copy. The example below expects ST’s layout with an ext4 rootfs immediately followed by the final userfs partition. Check the layout before removing userfs. The larger root keeps its existing partition ID so the stock kernel’s root= argument can still find it. stm32mpu-ecosystem-v6
+image="$work/gentoo-stm32mp157.img"
+test -s "$image" &&
+truncate -s +4G "$image" &&
+loop=$(sudo losetup --find --show --partscan "$image") &&
+sudo sgdisk -e "$loop" &&
+sudo parted "$loop" unit s print
+
+lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID "$loop"
+
+If the table matches, enter the partition numbers from parted. If it differs, stop at this checkpoint and save the output.
+read -r -p 'Partition number for rootfs: ' root_n
+read -r -p 'Partition number for trailing userfs: ' user_n
+
+sudo parted -s "$loop" rm "$user_n" &&
+sudo parted -s "$loop" resizepart "$root_n" 100% &&
+sudo partprobe "$loop" &&
+sudo udevadm settle
+
+root_part="${loop}p${root_n}"
+lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID "$loop"
+sudo e2fsck -f "$root_part"
+sudo resize2fs "$root_part"
+
+Check that rootfs is now several GiB and e2fsck completed before running resize2fs. Next, extract Gentoo to a staging directory and copy over the modules for the exact stock kernel you recorded. The separate ST boot partition supplies the kernel and device tree. stm32mpu-ecosystem-v6
+mnt="$work/sd-root"
+new="$work/gentoo-root"
+mkdir -p "$mnt" "$new"
+
+sudo mount "$root_part" "$mnt" &&
+sudo tar --numeric-owner --xattrs --xattrs-include='*.*' \
+  -xpf "$work/$stage" -C "$new"
+
+read -r -p 'Paste uname -r from the matching stock boot: ' kernel
+sudo ls -ld "$mnt/lib/modules/$kernel"
+
+Continue when the matching module directory is present. The rsync step replaces the stock userspace inside the image copy.
+sudo mkdir -p "$new/lib/modules" &&
+sudo cp -a "$mnt/lib/modules/$kernel" "$new/lib/modules/"
+
+if sudo test -d "$mnt/lib/firmware"; then
+  sudo mkdir -p "$new/lib/firmware"
+  sudo rsync -aHAX "$mnt/lib/firmware/" "$new/lib/firmware/"
+fi
+
+test "$(findmnt -nro SOURCE --mountpoint "$mnt")" = "$root_part" &&
+sudo test -f "$new/etc/gentoo-release" &&
+sudo test -d "$new/lib/modules/$kernel" &&
+sudo rsync -aHAX --numeric-ids --delete --exclude=/lost+found "$new/" "$mnt/"
+
+root_id=$(sudo blkid -s PARTUUID -o value "$root_part")
+test -n "$root_id" &&
+printf 'PARTUUID=%s / ext4 defaults 0 1\n' "$root_id" |
+  sudo tee "$mnt/etc/fstab"
+
+4. Set up a user, Ethernet, and SSH before the first boot
+Ubuntu WSL2 host. Create the key you’ll use to log in to the board. If your Ubuntu builder VM is still forwarded on port 2222, send it the public key over that connection.
+ssh-keygen -t ed25519 -f "$HOME/.ssh/enterosoft-task2"
+read -r -p 'Ubuntu builder VM username: ' builder_user
+scp -P 2222 "$HOME/.ssh/enterosoft-task2.pub" \
+  "$builder_user@127.0.0.1:nour-task2.pub"
+
+Ubuntu build machine. QEMU user-mode lets the x86 PC run the ARM commands inside the chroot. arch-chroot sets up the mounts needed by the installer. The Linux Kernel documentation
+sudo install -m 0644 "$HOME/nour-task2.pub" "$mnt/tmp/nour-task2.pub"
+sudo systemctl restart systemd-binfmt
+cat /proc/sys/fs/binfmt_misc/qemu-arm
+sudo arch-chroot "$mnt" /bin/true &&
+sudo arch-chroot "$mnt" /bin/bash
+
+Gentoo ARM chroot on the Ubuntu build machine. Confirm that the binhost URL matches armv7a_hf and the profile matches your Stage 3. If that Stage 3 already includes the matching sync-uri, use it. If the configuration is missing, add the one below. --getbinpkgonly makes Portage require binary packages, so the merge output gives you evidence for the Task 2 requirement. Gentoo’s ARMv7 hard-float mirror lists both packages. Gentoo wiki
+emerge-webrsync &&
+eselect profile show
+grep -R 'sync-uri' /etc/portage/binrepos.conf 2>/dev/null
+
+# Run this block only if the matching binhost is missing.
+mkdir -p /etc/portage/binrepos.conf
+cat >/etc/portage/binrepos.conf/task2.conf <<'EOF'
+[gentoo-armv7]
+sync-uri = https://distfiles-cdn.gentoo.org/releases/arm/binpackages/23.0/armv7a_hf/
+verify-signature = true
+EOF
+
+getuto &&
+emerge --ask --verbose --getbinpkgonly net-misc/openssh net-misc/dhcpcd
+
+Save the lines showing [binary]. If Portage reports a missing binary or USE mismatch, save that output before changing the profile or ABI.
+
+Still in the Gentoo ARM chroot. The serial line below assumes stock Linux showed console=ttySTM0,115200. Use the console device reported by your board. The passwords are for local console access and su. SSH will require your key. Community
+printf 'gentoo-stm32\n' >/etc/hostname
+useradd -m -U -G wheel -s /bin/bash nour
+passwd nour
+passwd root
+
+install -d -m 700 -o nour -g nour /home/nour/.ssh
+install -m 600 -o nour -g nour /tmp/nour-task2.pub \
+  /home/nour/.ssh/authorized_keys
+rm /tmp/nour-task2.pub
+
+sed -i '1i PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no' \
+  /etc/ssh/sshd_config
+
+grep -q '^[^#].*ttySTM0' /etc/inittab ||
+  printf '\ns0:12345:respawn:/sbin/agetty -L ttySTM0 115200 vt100\n' >>/etc/inittab
+
+rc-update add dhcpcd default
+rc-update add sshd default
+rc-update show default
+exit
+
+5. Write the spare card, boot, and prove it works
+Ubuntu build machine
+sync
+sudo umount "$mnt" &&
+sudo losetup -d "$loop"
+
+Ubuntu WSL2 host. If you built in the Ubuntu VM, bring the image back over the same SSH connection.
+scp -P 2222 \
+  "$builder_user@127.0.0.1:enterosoft-task2/gentoo-stm32mp157.img" \
+  "$HOME/"
+cd "$HOME" && explorer.exe .
+
+Windows. In Raspberry Pi Imager, choose Use custom, select gentoo-stm32mp157.img, then select the spare microSD. Writing erases that card. Let verification finish, insert the card in the STM32, and capture a cold boot in PuTTY. Raspberry Pi Documentation
+
+STM32 board → installed Gentoo, through PuTTY. Log in as nour and run:
+cat /etc/gentoo-release
+uname -m
+uname -r
+findmnt /
+rc-status
+ip -br addr
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+
+Ubuntu WSL2 host. Use the board’s Ethernet IP from ip -br addr. Compare the SSH fingerprint with the one you just saw directly on the serial console before accepting it.
+read -r -p 'Board Ethernet IP: ' board_ip
+ssh -i "$HOME/.ssh/enterosoft-task2" "nour@$board_ip"
+
+Installed Gentoo → now over SSH
+id
+hostname
+cat /etc/gentoo-release
+findmnt /
+
+Your demo is ready when you can show a cold boot on the physical board, Gentoo on the SD root filesystem, a non-root SSH session, and the [binary] Portage output. For GitHub, put the commands or scripts, the Stage 3 filename and checksum, and the relevant log excerpts in task-02-gentoo-stm32mp157/. Keep the .img and SSH private key local. In your own note, explain why you reused the ST kernel, why you chose the binhost over compiling on the board, and what changes if an attacker can remove or rewrite the SD card.
